@@ -585,6 +585,78 @@ export function extractStreamPreviewText(rawStream: string): string {
   return fragments.join('');
 }
 
+export interface StreamDelta {
+  text: string;
+  thinking: string;
+}
+
+/**
+ * 创建流式响应增量解析器：只解析新到达的完整行，返回本次新增的正文与思考内容；
+ * 字段取值与 extractChatCompletionStreamText / extractAnthropicStreamText 保持一致
+ */
+export function createStreamDeltaParser(): (chunk: string, isFinal?: boolean) => StreamDelta {
+  let pendingLine = '';
+
+  return (chunk, isFinal = false) => {
+    const lines = (pendingLine + chunk).split(/\r?\n/);
+    // 末行可能尚未传输完整，留到下次拼接；结束时再统一解析
+    pendingLine = isFinal ? '' : lines.pop() ?? '';
+    const delta: StreamDelta = { text: '', thinking: '' };
+
+    lines.forEach((line) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) {
+        return;
+      }
+      const payload = trimmed.slice(5).trim();
+      if (!payload || payload === '[DONE]') {
+        return;
+      }
+
+      try {
+        const parsed = JSON.parse(payload) as Record<string, unknown>;
+        if (parsed.type === 'content_block_delta') {
+          const blockDelta = parsed.delta as Record<string, unknown> | undefined;
+          if (blockDelta?.type === 'text_delta' && typeof blockDelta.text === 'string') {
+            delta.text += blockDelta.text;
+          }
+          if (blockDelta?.type === 'thinking_delta' && typeof blockDelta.thinking === 'string') {
+            delta.thinking += blockDelta.thinking;
+          }
+          return;
+        }
+
+        const choices = Array.isArray(parsed.choices) ? parsed.choices as Array<Record<string, unknown>> : [];
+        choices.forEach((choice) => {
+          const choiceDelta = choice.delta as Record<string, unknown> | undefined;
+          const message = choice.message as Record<string, unknown> | undefined;
+          const source = typeof choiceDelta?.content === 'string' || typeof choiceDelta?.reasoning_content === 'string'
+            ? choiceDelta
+            : typeof message?.content === 'string' || typeof message?.reasoning_content === 'string'
+              ? message
+              : undefined;
+          if (!source) {
+            if (typeof choice.text === 'string') {
+              delta.text += choice.text;
+            }
+            return;
+          }
+          if (typeof source.content === 'string') {
+            delta.text += source.content;
+          }
+          if (typeof source.reasoning_content === 'string') {
+            delta.thinking += source.reasoning_content;
+          }
+        });
+      } catch {
+        // 忽略无法解析的数据行，与最终提取逻辑保持一致
+      }
+    });
+
+    return delta;
+  };
+}
+
 export function extractAnthropicStreamText(rawStream: string): AnthropicStreamResult {
   const fragments: string[] = [];
   const thinkingFragments: string[] = [];

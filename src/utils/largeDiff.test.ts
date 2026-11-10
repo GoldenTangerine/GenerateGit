@@ -44,6 +44,7 @@ import {
   buildChatCompletionStreamPayload,
   buildRequestHeaders,
   buildRequestPayload,
+  createStreamDeltaParser,
   extractAnthropicResponseThinking,
   extractAnthropicResponseText,
   extractAnthropicStreamText,
@@ -938,6 +939,52 @@ test('流式预览解析未结束的 Chat 与 Anthropic 响应', () => {
 
   assert.equal(extractStreamPreviewText(chat), '🐞 fix: 修复');
   assert.equal(extractStreamPreviewText(anthropic), '✨ feat');
+});
+
+test('增量解析流式响应时正文与思考与最终提取结果一致', () => {
+  const chat = [
+    'data: {"choices":[{"delta":{"reasoning_content":"先看改动"}}]}',
+    'data: {"choices":[{"delta":{"reasoning_content":"，再定 type"}}]}',
+    'data: {"choices":[{"delta":{"content":"🐞 fix"}}]}',
+    'data: {"choices":[{"delta":{"content":": 修复\\n"}}]}',
+    'data: [DONE]',
+    ''
+  ].join('\n\n');
+  const anthropic = [
+    'event: message_start',
+    'data: {"type":"message_start","message":{"usage":{"input_tokens":10}}}',
+    'event: content_block_delta',
+    'data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"分析 diff"}}',
+    'event: content_block_delta',
+    'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"✨ feat: 新增"}}',
+    'event: message_stop',
+    'data: {"type":"message_stop"}',
+    ''
+  ].join('\n');
+
+  const collect = (raw: string) => {
+    const parse = createStreamDeltaParser();
+    let text = '';
+    let thinking = '';
+    // 按 7 字符切块，模拟一行被拆到多个网络包
+    for (let index = 0; index < raw.length; index += 7) {
+      const delta = parse(raw.slice(index, index + 7));
+      text += delta.text;
+      thinking += delta.thinking;
+    }
+    const tail = parse('', true);
+    return { text: (text + tail.text).trim(), thinking: (thinking + tail.thinking).trim() };
+  };
+
+  const chatResult = extractChatCompletionStreamText(chat);
+  assert.deepEqual(collect(chat), { text: chatResult.text, thinking: chatResult.thinking });
+  const anthropicResult = extractAnthropicStreamText(anthropic);
+  assert.deepEqual(collect(anthropic), { text: anthropicResult.text, thinking: anthropicResult.thinking });
+
+  // 未结束的末行先保留，补齐后才输出
+  const parse = createStreamDeltaParser();
+  assert.deepEqual(parse('data: {"choices":[{"delta":{"content":"半'), { text: '', thinking: '' });
+  assert.deepEqual(parse('行"}}]}\n'), { text: '半行', thinking: '' });
 });
 
 test('补充信息按需注入分析、归并和候选标题 Prompt', () => {

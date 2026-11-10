@@ -184,26 +184,32 @@ async function generateCommitMessageCommand(commandContext?: unknown) {
       logger.info(`使用输入框内容作为提交意图：${generationContext.userHint}`);
     }
 
+    // 需要选择候选标题时，选定前不写入输入框，避免接口较慢时用户提前提交未定稿的消息
+    const needsTitlePick = settings.titleCandidateCount > 1;
     const generated = await aiService.generateCommitMessage(diff, {
       signal: controller.signal,
       context: generationContext,
       onProgress: (text) => statusBar.setLoadingState(text),
-      onPartialText: (text) => {
-        repository.inputBox.value = text.replace(/^```[\w-]*\n?/, '');
-      }
+      onPartialText: needsTitlePick
+        ? undefined
+        : (text) => {
+          repository.inputBox.value = text.replace(/^```[\w-]*\n?/, '');
+        }
     });
     if (controller.signal.aborted) {
       throw new vscode.CancellationError();
     }
 
     let commitMessage = generated.message;
-    repository.inputBox.value = commitMessage;
-    if (settings.titleCandidateCount > 1) {
+    if (needsTitlePick) {
       statusBar.setLoadingState('生成候选标题');
       const titles = await aiService.generateTitleCandidates(generated, settings.titleCandidateCount, {
         context: generationContext,
         signal: controller.signal
       });
+      if (titles.length > 1) {
+        logger.info('等待选择提交标题...');
+      }
       const pickedTitle = await pickTitle(titles, controller.signal);
       if (controller.signal.aborted) {
         throw new vscode.CancellationError();
@@ -211,6 +217,7 @@ async function generateCommitMessageCommand(commandContext?: unknown) {
       if (pickedTitle) {
         commitMessage = [pickedTitle, ...commitMessage.split(/\r?\n/).slice(1)].join('\n');
       }
+      logger.info(`已确定提交标题：${commitMessage.split(/\r?\n/)[0]}`);
     }
     if (settings.appendIssueFooter) {
       commitMessage = appendIssueFooter(commitMessage, extractIssueFromBranch(branchName));

@@ -2,7 +2,7 @@
   "name": "generate-git-commit",
   "displayName": "AI Git Commit Message Generator",
   "description": "使用 AI 自动生成符合规范的 Git 提交消息",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "publisher": "shumin",
   "icon": "icon.png",
   "engines": {
@@ -322,7 +322,7 @@
           "default": 1,
           "minimum": 1,
           "maximum": 5,
-          "description": "候选标题数量；大于 1 时会额外请求一次并弹出列表供选择，1 表示不生成候选"
+          "description": "候选标题数量；大于 1 时会额外请求一次并弹出列表供选择，选定后才写入输入框，1 表示不生成候选"
         },
         "generateGitCommit.language": {
           "type": "string",
@@ -346,7 +346,7 @@
         "generateGitCommit.streamToInputBox": {
           "type": "boolean",
           "default": true,
-          "description": "单段 diff 且使用 Anthropic / OpenAI Chat 接口时，优先流式请求并实时写入输入框；显式设置 chatCompletionsDelivery 为 non-stream-first 时不生效，失败时自动回退并恢复原内容"
+          "description": "单段 diff 且使用 Anthropic / OpenAI Chat 接口时，优先流式请求并实时写入输入框，思考内容同步实时输出；titleCandidateCount 大于 1 时仍流式请求，但选定标题前不写入输入框；显式设置 chatCompletionsDelivery 为 non-stream-first 时不生效，失败时自动回退并恢复原内容"
         }
       }
     }

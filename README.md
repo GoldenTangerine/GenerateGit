@@ -72,10 +72,10 @@ pnpm run package
 | `useInputAsHint` | 将输入框已有内容作为提交意图参考 | `true` |
 | `recentCommitCount` | 参考最近提交的 scope 与措辞，`0` 关闭 | `10` |
 | `appendIssueFooter` | 分支名含 issue 编号时追加 `Refs:` 引用 | `true` |
-| `titleCandidateCount` | 候选标题数量（`1-5`），大于 1 时额外请求一次 | `1` |
+| `titleCandidateCount` | 候选标题数量（`1-5`），大于 1 时额外请求一次，选定标题后才写入输入框 | `1` |
 | `language` | 主题与描述语言：`zh-CN` / `en` | `zh-CN` |
 | `confirmChunkThreshold` | 分段数超过该值时先确认，`0` 关闭 | `5` |
-| `streamToInputBox` | 单段 diff 时流式请求并实时写入输入框 | `true` |
+| `streamToInputBox` | 单段 diff 时流式请求并实时写入输入框，思考内容同步实时输出；`titleCandidateCount` 大于 1 时仍流式请求，但选定标题前不写入输入框 | `true` |
 
 ### 思考配置
 

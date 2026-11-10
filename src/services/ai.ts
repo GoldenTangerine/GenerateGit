@@ -39,7 +39,7 @@ import {
   extractChatCompletionStreamText,
   extractResponseReasoningTokens,
   extractResponseThinking,
-  extractStreamPreviewText,
+  createStreamDeltaParser,
   normalizeApiMode,
   RequestBodyOverrides,
   requestWithThinkingFallback,
@@ -105,6 +105,10 @@ interface RequestWithRetryOptions {
   signal?: AbortSignal;
   // 流式请求时回调当前已收到的正文，用于实时预览
   onTextDelta?: (text: string) => void;
+  // 流式请求时回调本次新增的思考内容，用于实时输出到思考通道
+  onThinkingDelta?: (delta: string) => void;
+  // 每次开始读取流式响应体时回调，便于区分重试后的新内容
+  onStreamStart?: () => void;
 }
 
 export interface GenerateCommitOptions {
@@ -994,7 +998,7 @@ async function requestAnthropicTextFromStream(
       throw createApiRequestError(buildStatusLabel(response), response.status, responseDetails);
     }
 
-    const rawStream = await readStreamBody(response, options.onTextDelta);
+    const rawStream = await readStreamBody(response, options);
     const streamResult = extractAnthropicStreamText(rawStream);
     if (streamResult.text) {
       return streamResult;
@@ -1031,7 +1035,7 @@ async function requestChatCompletionTextFromStream(
       throw createApiRequestError(buildStatusLabel(response), response.status, responseDetails);
     }
 
-    const rawStream = await readStreamBody(response, options.onTextDelta);
+    const rawStream = await readStreamBody(response, options);
     const streamResult = extractChatCompletionStreamText(rawStream);
     if (streamResult.text) {
       return streamResult;
@@ -1049,30 +1053,57 @@ async function requestChatCompletionTextFromStream(
 }
 
 /**
- * 读取流式响应体；提供回调时逐块解析并推送当前正文
+ * 读取流式响应体；提供回调时逐块增量解析，实时推送正文与思考内容
  */
-async function readStreamBody(response: Response, onTextDelta?: (text: string) => void): Promise<string> {
-  if (!onTextDelta || !response.body) {
+async function readStreamBody(response: Response, options: RequestWithRetryOptions): Promise<string> {
+  const { onTextDelta, onThinkingDelta, onStreamStart } = options;
+  if ((!onTextDelta && !onThinkingDelta) || !response.body) {
     return response.text();
   }
 
+  onStreamStart?.();
+  const startedAt = Date.now();
+  logger.info('流式响应已建立，开始接收数据');
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
+  const parseDelta = createStreamDeltaParser();
   let rawStream = '';
-  let lastPreview = '';
+  let text = '';
+  let thinkingLength = 0;
+  const handleDelta = (chunk: string, isFinal: boolean) => {
+    const delta = parseDelta(chunk, isFinal);
+    if (delta.thinking) {
+      if (thinkingLength === 0) {
+        logger.info(`开始接收思考内容，耗时 ${Date.now() - startedAt}ms`);
+      }
+      thinkingLength += delta.thinking.length;
+      onThinkingDelta?.(delta.thinking);
+    }
+    if (delta.text) {
+      if (!text) {
+        logger.info(`开始接收正文，耗时 ${Date.now() - startedAt}ms`);
+      }
+      text += delta.text;
+      onTextDelta?.(text);
+    }
+  };
+
   for (;;) {
     const { done, value } = await reader.read();
     if (done) {
       break;
     }
-    rawStream += decoder.decode(value, { stream: true });
-    const preview = extractStreamPreviewText(rawStream);
-    if (preview !== lastPreview) {
-      lastPreview = preview;
-      onTextDelta(preview);
-    }
+    const chunk = decoder.decode(value, { stream: true });
+    rawStream += chunk;
+    handleDelta(chunk, false);
   }
-  return rawStream + decoder.decode();
+  const tail = decoder.decode();
+  rawStream += tail;
+  handleDelta(tail, true);
+  logger.info(
+    `流式响应接收完成，耗时 ${Date.now() - startedAt}ms，正文 ${text.length} 字符，思考 ${thinkingLength} 字符`
+  );
+  return rawStream;
 }
 
 function logUsage(mode: ResolvedApiMode, data: ApiResponse): void {
@@ -1563,9 +1594,8 @@ export async function generateCommitMessage(
   }
   // 用户显式选择非流式优先时（多为代理不支持流式），不为实时预览强制改走流式
   const canStreamPreview = config.chatCompletionsDelivery === 'stream-first' || !config.chatCompletionsDeliveryExplicit;
-  const streamPreview = diffChunks.length === 1 && config.streamToInputBox && canStreamPreview
-    ? options.onPartialText
-    : undefined;
+  // 单段请求时优先走流式，便于实时输出日志与思考；是否写入输入框由 onPartialText 决定
+  const preferStream = diffChunks.length === 1 && config.streamToInputBox && canStreamPreview;
 
   const retryStatusLabel = config.retryStatusCodes.length > 0
     ? config.retryStatusCodes.join(', ')
@@ -1608,10 +1638,10 @@ export async function generateCommitMessage(
       timeoutMs: config.requestTimeoutMs,
       retryStatusCodes: new Set(config.retryStatusCodes),
       signal,
-      onTextDelta: streamPreview
+      onTextDelta: preferStream ? options.onPartialText : undefined
     };
-    // 实时预览依赖流式响应，单段请求时优先走流式，失败会自动回退非流式
-    const chunkConfig: GenerateCommitConfig = streamPreview
+    // 实时输出依赖流式响应，失败会自动回退非流式
+    const chunkConfig: GenerateCommitConfig = preferStream
       ? { ...config, chatCompletionsDelivery: 'stream-first' }
       : config;
     let completedChunks = 0;
@@ -1641,7 +1671,9 @@ export async function generateCommitMessage(
           prompt,
           chunkFiles,
           requestOptions,
-          contextLabel
+          contextLabel,
+          // 多段并发时实时追加会互相穿插，只在单段请求时实时输出思考
+          diffChunks.length === 1
         );
         if (result.usageData) {
           logUsage(apiTarget.mode, result.usageData);
@@ -1825,6 +1857,36 @@ async function requestAiMessageWithPayload(
 }
 
 /**
+ * 发起请求并输出思考内容：liveThinking 为 true 且走流式时边接收边输出，否则在请求结束后整体输出
+ */
+async function requestAiMessageWithThinkingOutput(
+  apiTarget: ResolvedApiTarget,
+  config: GenerateCommitConfig,
+  model: string,
+  prompt: string,
+  requestOptions: RequestWithRetryOptions,
+  contextLabel: string,
+  liveThinking: boolean
+): Promise<AiMessageResult> {
+  const thinkingWriter = logger.createLiveThinkingWriter(contextLabel, apiTarget.mode, model);
+  const options: RequestWithRetryOptions = liveThinking
+    ? {
+      ...requestOptions,
+      onThinkingDelta: (delta) => thinkingWriter.append(delta),
+      onStreamStart: () => thinkingWriter.restart()
+    }
+    : requestOptions;
+  try {
+    const result = await requestAiMessage(apiTarget, config, model, prompt, options);
+    thinkingWriter.finish(result.thinking, result.reasoningTokens, config.thinkingEnabled);
+    return result;
+  } catch (error) {
+    thinkingWriter.interrupt(requestOptions.signal?.aborted ? '已取消' : '请求失败');
+    throw error;
+  }
+}
+
+/**
  * 对单个 Diff 分段或归并批次执行完整请求重试
  */
 async function requestValidatedAiMessage(
@@ -1834,24 +1896,20 @@ async function requestValidatedAiMessage(
   prompt: string,
   files: string[],
   requestOptions: RequestWithRetryOptions,
-  contextLabel: string
+  contextLabel: string,
+  liveThinking = false
 ): Promise<AiMessageResult> {
   try {
     return await retryAsyncTask(async () => {
-      const result = await requestAiMessage(apiTarget, config, model, prompt, requestOptions);
-      if (
-        config.thinkingEnabled
-        || Boolean(result.thinking)
-        || (typeof result.reasoningTokens === 'number' && result.reasoningTokens > 0)
-      ) {
-        logger.printThinkingOutput(
-          contextLabel,
-          apiTarget.mode,
-          model,
-          result.thinking,
-          result.reasoningTokens
-        );
-      }
+      const result = await requestAiMessageWithThinkingOutput(
+        apiTarget,
+        config,
+        model,
+        prompt,
+        requestOptions,
+        contextLabel,
+        liveThinking
+      );
       const cleanedText = cleanMarkdownCodeBlock(result.text);
       const validation = validateCommitMessage(cleanedText, files);
       if (!validation.valid) {
@@ -2041,19 +2099,37 @@ export async function generateTitleCandidates(
     context: { ...options.context, forcedType: generated.forcedType, language: config.language }
   });
 
+  // 与主消息保持一致：允许时优先流式，便于实时输出思考与进度
+  const preferStream = config.streamToInputBox
+    && (config.chatCompletionsDelivery === 'stream-first' || !config.chatCompletionsDeliveryExplicit);
+  const requestConfig: GenerateCommitConfig = preferStream
+    ? { ...config, chatCompletionsDelivery: 'stream-first' }
+    : config;
+  const startedAt = Date.now();
+  logger.info(`开始生成 ${count} 个候选标题，Prompt：${prompt.length} 字符`);
+
   try {
-    const result = await requestAiMessage(apiTarget, config, config.model, prompt, {
+    const result = await requestAiMessageWithThinkingOutput(apiTarget, requestConfig, config.model, prompt, {
       retryCount: config.retryCount,
       timeoutMs: config.requestTimeoutMs,
       retryStatusCodes: new Set(config.retryStatusCodes),
       signal: options.signal
-    });
+    }, '候选标题', true);
+    if (result.usageData) {
+      logUsage(apiTarget.mode, result.usageData);
+    }
     const titles = cleanMarkdownCodeBlock(result.text)
       .split(/\r?\n/)
       .map((line) => line.trim().replace(/^(?:[-*]|\d+[.、)])\s*/, ''))
       .filter((line) => parseCommitTitle(line))
       .map((line) => normalizeCommitTitle(line, generated.forcedType));
-    return Array.from(new Set([originalTitle, ...titles])).slice(0, count + 1);
+    const candidates = Array.from(new Set([originalTitle, ...titles])).slice(0, count + 1);
+    logger.infoBlock('候选标题生成完成', [
+      { label: '耗时', value: `${Date.now() - startedAt}ms` },
+      { label: '有效候选', value: `${candidates.length - 1} 个` },
+      ...candidates.map((title, index) => ({ label: index === 0 ? '原标题' : `候选 ${index}`, value: title }))
+    ]);
+    return candidates;
   } catch (error) {
     if (options.signal?.aborted) {
       throw createAbortError();

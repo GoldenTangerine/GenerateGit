@@ -129,6 +129,80 @@ export function printThinkingOutput(
   channel.appendLine('');
 }
 
+export interface LiveThinkingWriter {
+  /** 新的一次流式读取开始，已输出过内容时加分隔提示 */
+  restart(): void;
+  /** 追加思考增量 */
+  append(delta: string): void;
+  /** 本次请求结束；最终思考与实时输出不一致时补打完整内容 */
+  finish(finalThinking?: string, reasoningTokens?: number, printWhenEmpty?: boolean): void;
+  /** 请求失败或取消时收尾，避免下一段输出接在半行后面 */
+  interrupt(reason: string): void;
+}
+
+/**
+ * 创建思考内容实时输出器，流式响应时边接收边写入「AI Git Commit 思考」通道
+ */
+export function createLiveThinkingWriter(context: string, mode: string, model: string): LiveThinkingWriter {
+  let started = false;
+  let streamed = '';
+
+  const reset = () => {
+    started = false;
+    streamed = '';
+  };
+
+  return {
+    restart() {
+      if (started && streamed) {
+        getThinkingChannel()?.appendLine('\n[重新请求，以下为新的思考内容]');
+      }
+      streamed = '';
+    },
+    append(delta) {
+      const channel = getThinkingChannel();
+      if (!channel || !delta) {
+        return;
+      }
+      if (!started) {
+        channel.appendLine(`[${context}] ${mode} / ${model}`);
+        started = true;
+      }
+      channel.append(delta);
+      streamed += delta;
+    },
+    finish(finalThinking, reasoningTokens, printWhenEmpty = false) {
+      if (!started) {
+        reset();
+        if (printWhenEmpty || finalThinking?.trim() || (typeof reasoningTokens === 'number' && reasoningTokens > 0)) {
+          printThinkingOutput(context, mode, model, finalThinking, reasoningTokens);
+        }
+        return;
+      }
+      const channel = getThinkingChannel();
+      if (channel) {
+        channel.appendLine('');
+        const finalText = finalThinking?.trim();
+        if (finalText && finalText !== streamed.trim()) {
+          channel.appendLine('[完整思考内容]');
+          channel.appendLine(finalText);
+        }
+        if (typeof reasoningTokens === 'number') {
+          channel.appendLine(`思考 Token: ${reasoningTokens}`);
+        }
+        channel.appendLine('');
+      }
+      reset();
+    },
+    interrupt(reason) {
+      if (started) {
+        getThinkingChannel()?.appendLine(`\n[${reason}]\n`);
+      }
+      reset();
+    }
+  };
+}
+
 /**
  * 销毁输出通道
  */
