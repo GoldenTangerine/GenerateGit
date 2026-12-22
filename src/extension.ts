@@ -7,6 +7,7 @@
 import * as vscode from 'vscode';
 import * as gitService from './services/git';
 import * as aiService from './services/ai';
+import * as apiKeyService from './services/apiKey';
 import * as statusBar from './handlers/statusBar';
 import { Repository } from './types/git';
 import {
@@ -16,9 +17,11 @@ import {
   sanitizeUserHint
 } from './utils/commitContext';
 import * as logger from './utils/logger';
+import { replaceCommitTitle } from './utils/outputTemplate';
 
 const MAX_USER_HINT_LENGTH = 500;
 const MAX_TITLE_CANDIDATES = 5;
+const PREVIEW_INTERVAL_MS = 80;
 const STAGE_ALL_ACTION = '暂存全部并生成';
 const WORKING_TREE_ACTION = '分析未暂存改动';
 
@@ -57,11 +60,7 @@ export async function activate(context: vscode.ExtensionContext) {
   logger.initialize();
   logger.info('AI Git Commit Message Generator 扩展正在激活...');
 
-  // 初始化 Git API
-  const gitInitialized = await gitService.initGitAPI();
-  if (!gitInitialized) {
-    logger.warn('Git API 初始化失败，部分功能可能不可用');
-  }
+  apiKeyService.initialize(context);
 
   // 创建状态栏项
   const statusBarItem = statusBar.createStatusBarItem();
@@ -76,9 +75,27 @@ export async function activate(context: vscode.ExtensionContext) {
     statusBar.CANCEL_GENERATION_COMMAND,
     cancelCommitMessageGeneration
   );
-  context.subscriptions.push(generateCommand, cancelCommand);
+  const setApiKeyCommand = vscode.commands.registerCommand('generate-git-commit.setApiKey', setApiKeyHandler);
+  context.subscriptions.push(generateCommand, cancelCommand, setApiKeyCommand);
+
+  // 命令注册后再初始化 Git API；失败时会在生成前重新尝试
+  if (!await gitService.initGitAPI()) {
+    logger.warn('Git API 初始化失败，将在生成时重试');
+  }
 
   logger.info('AI Git Commit Message Generator 扩展已激活');
+}
+
+async function setApiKeyHandler(): Promise<void> {
+  try {
+    const apiKey = await apiKeyService.promptApiKey();
+    if (apiKey !== undefined) {
+      vscode.window.showInformationMessage(apiKey ? 'API Key 已保存' : 'API Key 已清除');
+    }
+  } catch (error) {
+    logger.error('保存 API Key 失败', error as Error);
+    vscode.window.showErrorMessage('保存 API Key 失败，请查看 AI Git Commit 日志');
+  }
 }
 
 /**
@@ -120,9 +137,27 @@ async function generateCommitMessageCommand(commandContext?: unknown) {
     const settings = getWorkflowSettings();
     originalInput = { repository, value: repository.inputBox.value };
 
+    // 先确认 API Key，避免暂存变更后才发现无法生成
+    const apiKey = await apiKeyService.getApiKey() || await apiKeyService.promptApiKey(controller.signal);
+    if (controller.signal.aborted) {
+      throw new vscode.CancellationError();
+    }
+    if (!apiKey) {
+      statusBar.setNormalState();
+      vscode.window.showWarningMessage('未配置 API Key，已取消生成');
+      logger.warn('未配置 API Key，取消生成');
+      return;
+    }
+
     // 暂存区为空时，询问是暂存全部还是只分析未暂存改动
     let staged = true;
     if (!gitService.hasStagedChanges(repository)) {
+      if (gitService.hasMergeConflicts(repository)) {
+        statusBar.setNormalState();
+        vscode.window.showWarningMessage(`[${repositoryLabel}] 存在未解决的冲突，请解决并暂存后再生成`);
+        logger.warn(`仓库 ${repositoryLabel} 存在未解决的冲突，取消生成`);
+        return;
+      }
       if (!gitService.hasWorkingTreeChanges(repository)) {
         statusBar.setNormalState();
         vscode.window.showWarningMessage(`[${repositoryLabel}] 没有可提交的变更`);
@@ -143,6 +178,9 @@ async function generateCommitMessageCommand(commandContext?: unknown) {
         logger.info('用户取消选择变更范围');
         return;
       }
+      if (controller.signal.aborted) {
+        throw new vscode.CancellationError();
+      }
       if (action === STAGE_ALL_ACTION) {
         await gitService.stageAllChanges(repository, controller.signal);
       } else {
@@ -150,11 +188,14 @@ async function generateCommitMessageCommand(commandContext?: unknown) {
       }
     }
 
-    const diff = await gitService.getDiff(repository, {
-      staged,
-      functionContext: settings.functionContext,
-      signal: controller.signal
-    });
+    const [diff, recentMessages] = await Promise.all([
+      gitService.getDiff(repository, {
+        staged,
+        functionContext: settings.functionContext,
+        signal: controller.signal
+      }),
+      gitService.getRecentCommitMessages(repository, settings.recentCommitCount)
+    ]);
     if (controller.signal.aborted) {
       throw new vscode.CancellationError();
     }
@@ -176,9 +217,7 @@ async function generateCommitMessageCommand(commandContext?: unknown) {
     const generationContext = {
       userHint: resolveUserHint(repository, settings),
       branchName,
-      recentTitles: sanitizeRecentTitles(
-        await gitService.getRecentCommitMessages(repository, settings.recentCommitCount)
-      )
+      recentTitles: sanitizeRecentTitles(recentMessages)
     };
     if (generationContext.userHint) {
       logger.info(`使用输入框内容作为提交意图：${generationContext.userHint}`);
@@ -186,13 +225,21 @@ async function generateCommitMessageCommand(commandContext?: unknown) {
 
     // 需要选择候选标题时，选定前不写入输入框，避免接口较慢时用户提前提交未定稿的消息
     const needsTitlePick = settings.titleCandidateCount > 1;
+    let lastPreviewAt = 0;
     const generated = await aiService.generateCommitMessage(diff, {
+      apiKey,
       signal: controller.signal,
       context: generationContext,
       onProgress: (text) => statusBar.setLoadingState(text),
       onPartialText: needsTitlePick
         ? undefined
         : (text) => {
+          // 限制刷新频率；完整结果会在结束后统一写入
+          const now = Date.now();
+          if (now - lastPreviewAt < PREVIEW_INTERVAL_MS) {
+            return;
+          }
+          lastPreviewAt = now;
           repository.inputBox.value = text.replace(/^```[\w-]*\n?/, '');
         }
     });
@@ -201,9 +248,11 @@ async function generateCommitMessageCommand(commandContext?: unknown) {
     }
 
     let commitMessage = generated.message;
+    let commitTitle = generated.title;
     if (needsTitlePick) {
       statusBar.setLoadingState('生成候选标题');
       const titles = await aiService.generateTitleCandidates(generated, settings.titleCandidateCount, {
+        apiKey,
         context: generationContext,
         signal: controller.signal
       });
@@ -215,9 +264,10 @@ async function generateCommitMessageCommand(commandContext?: unknown) {
         throw new vscode.CancellationError();
       }
       if (pickedTitle) {
-        commitMessage = [pickedTitle, ...commitMessage.split(/\r?\n/).slice(1)].join('\n');
+        commitMessage = replaceCommitTitle(commitMessage, commitTitle, pickedTitle);
+        commitTitle = pickedTitle;
       }
-      logger.info(`已确定提交标题：${commitMessage.split(/\r?\n/)[0]}`);
+      logger.info(`已确定提交标题：${commitTitle}`);
     }
     if (settings.appendIssueFooter) {
       commitMessage = appendIssueFooter(commitMessage, extractIssueFromBranch(branchName));
@@ -234,6 +284,7 @@ async function generateCommitMessageCommand(commandContext?: unknown) {
 
       // 自动聚焦到 SCM 视图
       vscode.commands.executeCommand('workbench.view.scm');
+      void apiKeyService.offerMigration();
     } else {
       statusBar.setErrorState();
       vscode.window.showErrorMessage('无法设置提交消息');

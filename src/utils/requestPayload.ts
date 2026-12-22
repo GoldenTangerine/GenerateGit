@@ -53,6 +53,7 @@ export interface AnthropicApiResponse {
     text?: string;
     thinking?: string;
   }>;
+  stop_reason?: string | null;
   usage?: AnthropicUsage;
 }
 
@@ -60,6 +61,15 @@ export interface AnthropicStreamResult {
   text: string;
   thinking?: string;
   usage?: AnthropicUsage;
+  /** 输出达到 token 上限被截断 */
+  truncated?: boolean;
+}
+
+export interface ResponsesStreamResult {
+  text: string;
+  thinking?: string;
+  /** 结束事件携带的完整响应对象 */
+  response: Record<string, unknown>;
 }
 
 export interface ChatCompletionStreamResult {
@@ -73,6 +83,8 @@ export interface ChatCompletionStreamResult {
       reasoning_tokens?: number;
     };
   };
+  /** 输出达到 token 上限被截断 */
+  truncated?: boolean;
 }
 
 const OPENAI_API_HOSTS = new Set(['api.openai.com']);
@@ -320,13 +332,27 @@ export async function requestWithThinkingFallback<T>(
   }
 }
 
+/**
+ * 判断错误是否由内置思考字段不受支持引起；优先依据结构化的 code / param，缺失时再匹配错误摘要
+ */
 export function shouldFallbackThinkingRequest(
   mode: ResolvedApiMode,
   status: number,
-  errorText: string
+  errorText: string,
+  structured: { code?: string; param?: string } = {}
 ): boolean {
   if (status !== 400 && status !== 422) {
     return false;
+  }
+
+  const modeFields: Record<ResolvedApiMode, string[]> = {
+    'openai-responses': ['reasoning', 'summary'],
+    'openai-chat': ['reasoning_effort', 'max_completion_tokens'],
+    anthropic: ['thinking', 'output_config', 'adaptive', 'display']
+  };
+  const param = structured.param?.toLowerCase();
+  if (param && /^(?:unsupported|unknown)_(?:parameter|field)$/i.test(structured.code || '')) {
+    return modeFields[mode].some((field) => param.includes(field));
   }
 
   const details = errorText.toLowerCase();
@@ -343,11 +369,6 @@ export function shouldFallbackThinkingRequest(
     return false;
   }
 
-  const modeFields: Record<ResolvedApiMode, string[]> = {
-    'openai-responses': ['reasoning', 'summary'],
-    'openai-chat': ['reasoning_effort', 'max_completion_tokens'],
-    anthropic: ['thinking', 'output_config', 'adaptive', 'display']
-  };
   return modeFields[mode].some((field) => details.includes(field));
 }
 
@@ -374,7 +395,10 @@ export function sanitizeThinkingResponseText(rawText: string): string {
       }
 
       try {
-        return `data: ${sanitizeJson(JSON.parse(payload))}`;
+        const parsed = JSON.parse(payload) as Record<string, unknown> | null;
+        return typeof parsed?.type === 'string' && parsed.type.startsWith('response.reasoning')
+          ? 'data: [思考内容仅输出到临时通道]'
+          : `data: ${sanitizeJson(parsed)}`;
       } catch {
         return /["'](?:reasoning_content|thinking|summary)["']\s*:/i.test(payload)
           ? 'data: [思考内容仅输出到临时通道]'
@@ -477,22 +501,12 @@ export function extractAnthropicResponseText(data: AnthropicApiResponse): string
     .trim();
 }
 
-export function extractAnthropicResponseThinking(data: AnthropicApiResponse): string {
-  if (!Array.isArray(data.content)) {
-    return '';
-  }
-
-  return data.content
-    .filter((block) => block?.type === 'thinking' && typeof block.thinking === 'string')
-    .map((block) => block.thinking || '')
-    .join('\n')
-    .trim();
-}
-
 export function extractChatCompletionStreamText(rawStream: string): ChatCompletionStreamResult {
   const fragments: string[] = [];
   const thinkingFragments: string[] = [];
   let usage: ChatCompletionStreamResult['usage'];
+  let truncated = false;
+  let streamError: string | undefined;
 
   rawStream.split(/\r?\n/).forEach((line) => {
     const trimmed = line.trim();
@@ -512,7 +526,11 @@ export function extractChatCompletionStreamText(rawStream: string): ChatCompleti
       if (parsedUsage) {
         usage = parsedUsage;
       }
+      if (parsed.error) {
+        streamError = describeStreamError(parsed.error);
+      }
       choices.forEach((choice) => {
+        truncated = truncated || choice.finish_reason === 'length';
         const delta = choice.delta as Record<string, unknown> | undefined;
         // 流式 delta 需直接取字符串，不做 trim，否则单独的 "\n" chunk 会被清除
         if (typeof delta?.content === 'string') {
@@ -545,44 +563,62 @@ export function extractChatCompletionStreamText(rawStream: string): ChatCompleti
     }
   });
 
+  if (streamError) {
+    throw new Error(`流式响应错误：${streamError}`);
+  }
+
   return {
     text: fragments.join('').trim(),
     thinking: thinkingFragments.join('').trim() || undefined,
-    usage
+    usage,
+    ...(truncated ? { truncated } : {})
   };
 }
 
-/**
- * 宽松解析未结束的流式响应，仅用于实时预览正文；兼容 OpenAI Chat 与 Anthropic 事件格式
- */
-export function extractStreamPreviewText(rawStream: string): string {
-  const fragments: string[] = [];
+function describeStreamError(value: unknown): string {
+  if (typeof value === 'string') {
+    return value;
+  }
+  const message = (value as Record<string, unknown> | undefined)?.message;
+  return typeof message === 'string' && message ? message : '未知错误';
+}
 
-  for (const line of rawStream.split(/\r?\n/)) {
+/**
+ * 解析 Responses API 的流式事件；必须收到 completed 或 incomplete 才视为有效结果
+ */
+export function extractResponsesStreamResult(rawStream: string): ResponsesStreamResult {
+  const parseDelta = createStreamDeltaParser();
+  const { text, thinking } = parseDelta(rawStream, true);
+  let response: Record<string, unknown> | undefined;
+  let streamError: string | undefined;
+
+  rawStream.split(/\r?\n/).forEach((line) => {
     const trimmed = line.trim();
     if (!trimmed.startsWith('data:')) {
-      continue;
+      return;
     }
     try {
       const parsed = JSON.parse(trimmed.slice(5).trim()) as Record<string, unknown>;
-      const delta = parsed.delta as Record<string, unknown> | undefined;
-      if (parsed.type === 'content_block_delta' && delta?.type === 'text_delta' && typeof delta.text === 'string') {
-        fragments.push(delta.text);
-        continue;
+      const eventResponse = parsed.response as Record<string, unknown> | undefined;
+      if (parsed.type === 'response.completed' || parsed.type === 'response.incomplete') {
+        response = eventResponse;
+      } else if (parsed.type === 'response.failed') {
+        streamError = describeStreamError(eventResponse?.error);
+      } else if (parsed.type === 'error') {
+        streamError = describeStreamError(parsed.error ?? parsed);
       }
-      const choices = Array.isArray(parsed.choices) ? parsed.choices as Array<Record<string, unknown>> : [];
-      choices.forEach((choice) => {
-        const choiceDelta = choice.delta as Record<string, unknown> | undefined;
-        if (typeof choiceDelta?.content === 'string') {
-          fragments.push(choiceDelta.content);
-        }
-      });
     } catch {
-      // 最后一行可能尚未传输完整，忽略即可
+      // 忽略无法解析的数据行
     }
-  }
+  });
 
-  return fragments.join('');
+  if (streamError) {
+    throw new Error(`Responses 流式响应错误：${streamError}`);
+  }
+  if (!response) {
+    throw new Error('Responses 流式响应不完整：缺少 response.completed');
+  }
+  return { text: text.trim(), thinking: thinking.trim() || undefined, response };
 }
 
 export interface StreamDelta {
@@ -592,7 +628,7 @@ export interface StreamDelta {
 
 /**
  * 创建流式响应增量解析器：只解析新到达的完整行，返回本次新增的正文与思考内容；
- * 字段取值与 extractChatCompletionStreamText / extractAnthropicStreamText 保持一致
+ * 字段取值与各接口的最终提取函数保持一致
  */
 export function createStreamDeltaParser(): (chunk: string, isFinal?: boolean) => StreamDelta {
   let pendingLine = '';
@@ -623,6 +659,19 @@ export function createStreamDeltaParser(): (chunk: string, isFinal?: boolean) =>
           if (blockDelta?.type === 'thinking_delta' && typeof blockDelta.thinking === 'string') {
             delta.thinking += blockDelta.thinking;
           }
+          return;
+        }
+        if (parsed.type === 'response.output_text.delta' && typeof parsed.delta === 'string') {
+          delta.text += parsed.delta;
+          return;
+        }
+        if (parsed.type === 'response.reasoning_summary_text.delta' && typeof parsed.delta === 'string') {
+          delta.thinking += parsed.delta;
+          return;
+        }
+        if (parsed.type === 'response.reasoning_summary_text.done') {
+          // 多段思考摘要之间补换行，避免首尾相连
+          delta.thinking += '\n';
           return;
         }
 
@@ -664,6 +713,7 @@ export function extractAnthropicStreamText(rawStream: string): AnthropicStreamRe
   let outputTokens: number | undefined;
   let receivedMessageStart = false;
   let receivedMessageStop = false;
+  let truncated = false;
   let streamError: string | undefined;
 
   rawStream.split(/\r?\n/).forEach((line) => {
@@ -713,6 +763,8 @@ export function extractAnthropicStreamText(rawStream: string): AnthropicStreamRe
       }
 
       if (eventType === 'message_delta') {
+        const messageDelta = parsed.delta as Record<string, unknown> | undefined;
+        truncated = truncated || messageDelta?.stop_reason === 'max_tokens';
         const usage = parsed.usage as Record<string, unknown> | undefined;
         if (typeof usage?.output_tokens === 'number') {
           outputTokens = usage.output_tokens;
@@ -744,7 +796,8 @@ export function extractAnthropicStreamText(rawStream: string): AnthropicStreamRe
   return {
     text: fragments.join('').trim(),
     thinking: thinkingFragments.join('').trim() || undefined,
-    usage
+    usage,
+    ...(truncated ? { truncated } : {})
   };
 }
 

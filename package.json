@@ -2,7 +2,7 @@
   "name": "generate-git-commit",
   "displayName": "AI Git Commit Message Generator",
   "description": "使用 AI 自动生成符合规范的 Git 提交消息",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "publisher": "shumin",
   "icon": "icon.png",
   "engines": {
@@ -29,6 +29,11 @@
         "command": "generate-git-commit.generate",
         "title": "生成 Git 提交消息",
         "icon": "$(sparkle)",
+        "category": "Git"
+      },
+      {
+        "command": "generate-git-commit.setApiKey",
+        "title": "设置 AI API Key",
         "category": "Git"
       }
     ],
@@ -61,8 +66,9 @@
       "properties": {
         "generateGitCommit.apiEndpoint": {
           "type": "string",
+          "scope": "application",
           "default": "https://api.openai.com/v1",
-          "description": "AI API 地址，支持填写 base URL（如 /v1）或完整端点（如 /v1/messages、/v1/chat/completions、/v1/responses）"
+          "description": "AI API 地址，支持填写 base URL（如 /v1）或完整端点（如 /v1/messages、/v1/chat/completions、/v1/responses）；仅支持在用户设置中配置，避免仓库内的工作区设置改写请求地址"
         },
         "generateGitCommit.apiMode": {
           "type": "string",
@@ -92,12 +98,13 @@
             "优先使用非流式 JSON 响应；如果响应缺少正文，则自动回退到流式解析",
             "优先使用流式响应；如果流式请求失败或未提取到正文，则自动回退到非流式 JSON 响应"
           ],
-          "description": "流式正文获取策略（在 apiMode 为 anthropic、openai-chat 或自动落到 OpenAI Chat 时生效）"
+          "description": "正文获取策略；未显式设置时，单段 diff 的实时预览会优先使用流式"
         },
         "generateGitCommit.apiKey": {
           "type": "string",
+          "scope": "application",
           "default": "",
-          "description": "AI API 密钥"
+          "description": "AI API 密钥（明文保存，仅支持用户设置）。建议留空，改用命令“Git: 设置 AI API Key”保存到系统安全存储"
         },
         "generateGitCommit.model": {
           "type": "string",
@@ -185,19 +192,25 @@
         "generateGitCommit.redactPatterns": {
           "type": "array",
           "default": [
-            "-----BEGIN [^-]+ PRIVATE KEY-----[\\s\\S]*?-----END [^-]+ PRIVATE KEY-----",
-            "sk-[A-Za-z0-9]{16,}",
-            "ghp_[A-Za-z0-9]{36}",
+            "-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----(?:(?!\\ndiff --git )[\\s\\S])*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----",
+            "(?<![A-Za-z0-9])sk-(?:(?:proj|svcacct|admin|ant|or)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{16,})",
+            "gh[pousr]_[A-Za-z0-9]{36,}",
             "github_pat_[A-Za-z0-9_]{22,}",
+            "glpat-[A-Za-z0-9_-]{20,}",
             "xox[baprs]-[A-Za-z0-9-]{10,}",
+            "(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])",
+            "AIza[A-Za-z0-9_-]{35}",
             "eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+",
-            "(?:api|access|secret|token)[_-]?key\\s*[:=]\\s*[\\\"']?[A-Za-z0-9_\\-]{16,}[\\\"']?"
+            "(?<=(?:(?:api|access|secret|private|client|auth)[_-]?(?:key|secret|token)|password|passwd|secret|token)[\"']?\\s{0,4}[:=]\\s{0,4})[\"'][!#-&(-~]{8,}[\"']",
+            "(?<=(?:(?:api|access|secret|private|client|auth|token)[_-]?(?:key|secret|token)|password|passwd|secret|token)\\s{0,4}[:=]\\s{0,4})(?=[A-Za-z_+/=-]*\\d)[A-Za-z0-9_+/=-]{16,}",
+            "(?<=(?:^|\\n)[+\\- ]?(?:export )?[A-Za-z0-9_]{0,64}(?:password|passwd|secret|token|api_?key|access_?key|private_?key)=)[^\\s]+",
+            "(?<=://[^\\s:/@]{0,64}:)[^\\s/@]+(?=@)"
           ],
-          "description": "敏感信息脱敏正则列表（应用于 diff 内容）"
+          "description": "敏感信息脱敏正则列表（应用于 diff、提交意图、分支名和近期提交，忽略大小写）"
         },
         "generateGitCommit.maxDiffLength": {
           "type": "number",
-          "default": 10000,
+          "default": 20000,
           "minimum": 1000,
           "description": "单段 diff 上限（JavaScript UTF-16 字符）；实际输入还包含 Prompt、文件清单和模板，并需为最大输出 token 预留上下文；字符数不等于模型 token 数"
         },
@@ -216,7 +229,7 @@
         },
         "generateGitCommit.diffConcurrency": {
           "type": "number",
-          "default": 1,
+          "default": 3,
           "minimum": 1,
           "maximum": 10,
           "description": "Diff 分段分析与远程归并的最大并发请求数，1 表示串行"
@@ -240,7 +253,7 @@
         "generateGitCommit.retryCount": {
           "type": "number",
           "default": 5,
-          "description": "底层请求与每个 Diff 分段完整分析的自动重试次数（不包含首次请求）"
+          "description": "底层请求与每个 Diff 分段完整分析的自动重试次数（不包含首次请求）；鉴权失败、参数错误、地址错误和输出截断不会重试"
         },
         "generateGitCommit.retryStatusCodes": {
           "type": "array",
@@ -260,7 +273,7 @@
         "generateGitCommit.requestTimeoutMs": {
           "type": "number",
           "default": 60000,
-          "description": "单次底层 API 请求全流程超时时间（毫秒），包含连接、响应体读取和解析"
+          "description": "请求超时时间（毫秒）：非流式为单次请求全流程，流式为连续未收到数据的最长时间"
         },
         "generateGitCommit.diffContext": {
           "type": "string",
@@ -346,7 +359,7 @@
         "generateGitCommit.streamToInputBox": {
           "type": "boolean",
           "default": true,
-          "description": "单段 diff 且使用 Anthropic / OpenAI Chat 接口时，优先流式请求并实时写入输入框，思考内容同步实时输出；titleCandidateCount 大于 1 时仍流式请求，但选定标题前不写入输入框；显式设置 chatCompletionsDelivery 为 non-stream-first 时不生效，失败时自动回退并恢复原内容"
+          "description": "单段 diff 时优先流式请求并实时写入输入框，思考内容同步实时输出；titleCandidateCount 大于 1 时仍流式请求，但选定标题前不写入输入框；显式设置 chatCompletionsDelivery 为 non-stream-first 时不生效，失败时自动回退并恢复原内容"
         }
       }
     }
@@ -355,7 +368,7 @@
     "vscode:prepublish": "pnpm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "test": "node --test out/utils/largeDiff.test.js",
+    "test": "node --test out/services/*.test.js out/utils/*.test.js",
     "pretest": "pnpm run compile",
     "package": "vsce package --no-dependencies"
   },
@@ -366,7 +379,7 @@
   },
   "repository": {
     "type": "git",
-    "url": ""
+    "url": "https://github.com/GoldenTangerine/GenerateGit.git"
   },
   "license": "MIT"
 }

@@ -52,8 +52,8 @@ jobs:
       - name: Install vsce
         run: pnpm add -g @vscode/vsce
 
-      - name: Build
-        run: pnpm run compile
+      - name: Build and test
+        run: pnpm test
 
       - name: Package VSIX
         run: pnpm run package

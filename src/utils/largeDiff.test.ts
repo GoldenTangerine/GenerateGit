@@ -45,11 +45,9 @@ import {
   buildRequestHeaders,
   buildRequestPayload,
   createStreamDeltaParser,
-  extractAnthropicResponseThinking,
   extractAnthropicResponseText,
   extractAnthropicStreamText,
   extractChatCompletionStreamText,
-  extractStreamPreviewText,
   extractResponseReasoningTokens,
   extractResponseThinking,
   mergeRequestBodyOverrides,
@@ -739,7 +737,7 @@ test('Anthropic 非流式响应仅拼接文本内容块', () => {
   const text = extractAnthropicResponseText(response);
 
   assert.equal(text, 'first\nsecond');
-  assert.equal(extractAnthropicResponseThinking(response), 'analysis');
+  assert.equal(extractResponseThinking('anthropic', response), 'analysis');
 });
 
 test('三种 API 模式从标准字段提取思考摘要和 token', () => {
@@ -931,14 +929,6 @@ test('近期提交标题去掉 emoji 和 type 并过滤合并提交', () => {
 test('强制 type 改写标题并补全缺失的 type', () => {
   assert.equal(normalizeCommitTitle('🌈 style(readme): 更新安装说明', 'docs'), '📃 docs(readme): 更新安装说明');
   assert.equal(normalizeCommitTitle('更新安装说明', 'docs'), '📃 docs: 更新安装说明');
-});
-
-test('流式预览解析未结束的 Chat 与 Anthropic 响应', () => {
-  const chat = 'data: {"choices":[{"delta":{"content":"🐞 fix"}}]}\n\ndata: {"choices":[{"delta":{"content":": 修复"}}]}\n\ndata: {"choi';
-  const anthropic = 'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"✨ feat"}}\n';
-
-  assert.equal(extractStreamPreviewText(chat), '🐞 fix: 修复');
-  assert.equal(extractStreamPreviewText(anthropic), '✨ feat');
 });
 
 test('增量解析流式响应时正文与思考与最终提取结果一致', () => {

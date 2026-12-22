@@ -86,8 +86,11 @@ export async function resolveRepository(
   context?: unknown,
   options: ResolveRepositoryOptions = {}
 ): Promise<Repository | undefined> {
+  // Git 扩展可能在本扩展激活后才启用，此处重新尝试初始化
+  if (!gitAPI && !await initGitAPI()) {
+    return undefined;
+  }
   if (!gitAPI) {
-    logger.warn('Git API 未初始化');
     return undefined;
   }
 
@@ -144,23 +147,29 @@ export async function resolveRepository(
 export async function getDiff(repository: Repository, options: GetDiffOptions): Promise<string | undefined> {
   const scopeLabel = options.staged ? '暂存区' : '工作区';
   // 标准 diff 与扩展 diff 使用相同参数，保证按文件头匹配时格式一致
-  const baseArgs = ['diff', '--no-color', '--no-ext-diff', ...(options.staged ? ['--cached'] : [])];
+  // 显式指定路径前缀，避免用户的 diff.noprefix / diff.mnemonicPrefix 配置导致文件头无法解析
+  const baseArgs = [
+    'diff', '--no-color', '--no-ext-diff', '--src-prefix=a/', '--dst-prefix=b/',
+    ...(options.staged ? ['--cached'] : [])
+  ];
   let diff: string;
 
   try {
-    diff = await runGit(repository, baseArgs, options.signal);
-    if (options.functionContext && diff.trim()) {
-      try {
-        const extendedDiff = await runGit(repository, [...baseArgs, '--function-context'], options.signal);
-        const mergedDiff = mergeFunctionContextDiff(diff, extendedDiff);
-        logger.info(`已合并函数级上下文，diff 长度：${diff.length} -> ${mergedDiff.length} 字符`);
-        diff = mergedDiff;
-      } catch (error) {
-        if (options.signal?.aborted) {
-          throw error;
-        }
-        logger.warn(`获取函数级上下文失败，使用标准 diff：${(error as Error).message}`);
-      }
+    const [standardDiff, extendedDiff] = await Promise.all([
+      runGit(repository, baseArgs, options.signal),
+      options.functionContext
+        ? runGit(repository, [...baseArgs, '--function-context'], options.signal).catch((error: Error) => {
+          if (!options.signal?.aborted) {
+            logger.warn(`获取函数级上下文失败，使用标准 diff：${error.message}`);
+          }
+          return undefined;
+        })
+        : undefined
+    ]);
+    diff = standardDiff;
+    if (extendedDiff && standardDiff.trim()) {
+      diff = mergeFunctionContextDiff(standardDiff, extendedDiff);
+      logger.info(`已合并函数级上下文，diff 长度：${standardDiff.length} -> ${diff.length} 字符`);
     }
   } catch (error) {
     if (options.signal?.aborted) {
@@ -188,6 +197,10 @@ export async function getDiff(repository: Repository, options: GetDiffOptions): 
  * 暂存全部变更（包含未跟踪文件）
  */
 export async function stageAllChanges(repository: Repository, signal?: AbortSignal): Promise<void> {
+  // 直接查询 Git，避免界面状态滞后时把带冲突标记的文件标记为已解决
+  if ((await runGit(repository, ['ls-files', '--unmerged'], signal)).trim()) {
+    throw new Error('存在未解决的冲突，请解决并暂存后再生成');
+  }
   await runGit(repository, ['add', '-A'], signal);
   logger.info(`已暂存 ${getRepositoryLabel(repository)} 的全部变更`);
 }
@@ -213,6 +226,13 @@ export async function getRecentCommitMessages(repository: Repository, count: num
  */
 export function hasWorkingTreeChanges(repository: Repository): boolean {
   return repository.state.workingTreeChanges.length + (repository.state.untrackedChanges?.length ?? 0) > 0;
+}
+
+/**
+ * 检查是否存在未解决的合并冲突
+ */
+export function hasMergeConflicts(repository: Repository): boolean {
+  return repository.state.mergeChanges.length > 0;
 }
 
 /**

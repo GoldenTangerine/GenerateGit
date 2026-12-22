@@ -8,7 +8,7 @@
  * @FilePath: src/utils/largeDiff.ts
  */
 
-import { COMMIT_TYPES, CommitType } from './prompt';
+import { COMMIT_TYPES, CommitLanguage, CommitType } from './prompt';
 
 const DIFF_HEADER = 'diff --git ';
 const COMMIT_TITLE_PATTERN = /^(?:(\S+)\s+)?([a-z]+)(\([^)]*\))?(!)?\s*[:：]\s*(.+)$/;
@@ -37,6 +37,8 @@ export interface RetryAsyncTaskOptions {
   retryCount: number;
   signal?: AbortSignal;
   getDelayMs?: (attempt: number) => number;
+  /** 返回 false 时不再重试，直接抛出当前错误 */
+  shouldRetry?: (error: unknown) => boolean;
   onRetry?: (error: unknown, attempt: number, maxAttempts: number, delayMs: number) => void;
 }
 
@@ -170,7 +172,7 @@ export async function retryAsyncTask<T>(
       if (options.signal?.aborted) {
         throw createAbortError();
       }
-      if (attempt >= maxAttempts) {
+      if (attempt >= maxAttempts || options.shouldRetry?.(error) === false) {
         throw error;
       }
 
@@ -298,16 +300,13 @@ export function parseFileChanges(message: string, files: string[]): FileChange[]
   const seen = new Set<string>();
 
   for (const line of message.split(/\r?\n/)) {
-    const match = line.trim().match(/^-+\s*(?:\[([^\]]+)\]\s*)?(.+?)\s*[:：]\s*(.+)$/);
-    if (!match) {
+    const match = line.trim().match(/^(?:-+|\*(?!\*))\s*(?:\*{0,2}\[([^\]]+)\]\*{0,2}\s*)?(.+)$/);
+    const parsed = match && parsePathAndDescription(match[2], fileSet);
+    if (!match || !parsed) {
       continue;
     }
 
-    const file = normalizePathToken(match[2]);
-    const description = match[3].trim();
-    if (!fileSet.has(file) || !description) {
-      continue;
-    }
+    const { file, description } = parsed;
 
     const type = normalizeChangeType(match[1]);
     const key = `${file}\0${type}\0${description}`;
@@ -320,7 +319,28 @@ export function parseFileChanges(message: string, files: string[]): FileChange[]
   return changes;
 }
 
-export function buildChangeLines(files: string[], changes: FileChange[]): string[] {
+/**
+ * 拆分“路径：描述”；逐个冒号尝试，兼容文件名自身包含冒号的情况
+ */
+function parsePathAndDescription(
+  text: string,
+  fileSet: Set<string>
+): { file: string; description: string } | undefined {
+  for (const separator of text.matchAll(/[:：]/g)) {
+    const file = resolvePathToken(text.slice(0, separator.index), fileSet);
+    const description = text.slice(separator.index + 1).replace(/^\s*\*\*(?=\s)/, '').trim();
+    if (file && description) {
+      return { file, description };
+    }
+  }
+  return undefined;
+}
+
+export function buildChangeLines(
+  files: string[],
+  changes: FileChange[],
+  language: CommitLanguage = 'zh-CN'
+): string[] {
   const changesByFile = new Map<string, FileChange[]>();
   for (const change of changes) {
     const values = changesByFile.get(change.file) || [];
@@ -331,7 +351,7 @@ export function buildChangeLines(files: string[], changes: FileChange[]): string
   return files.flatMap((file) => {
     const values = changesByFile.get(file);
     if (!values || values.length === 0) {
-      return [`- [未分类] ${file}：${buildFallbackDescription(file)}`];
+      return [`- [未分类] ${file}：${buildFallbackDescription(file, language)}`];
     }
     return values.map((change) => `- [${change.type}] ${file}：${change.description}`);
   });
@@ -404,7 +424,15 @@ function findLineBoundary(text: string, offset: number, length: number): number 
 }
 
 export function extractCommitTitle(message: string): string | undefined {
-  const lines = message.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const lines = message
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('```'));
+  // 优先选取符合规范的标题行，跳过模型附带的开场白或模板中的固定文字
+  const conventional = lines.find((line) => !/^[-*]/.test(line) && parseCommitTitle(line));
+  if (conventional) {
+    return conventional;
+  }
   if (lines.length === 0) {
     return undefined;
   }
@@ -426,19 +454,22 @@ function normalizeChangeType(value: string | undefined): ChangeType {
   return normalized && CHANGE_TYPES.has(normalized) ? normalized : '未分类';
 }
 
-function normalizePathToken(value: string): string {
-  let normalized = value.trim();
-  if (normalized.startsWith('./')) {
-    normalized = normalized.slice(2);
-  }
-  if (normalized.startsWith('a/') || normalized.startsWith('b/')) {
-    normalized = normalized.slice(2);
-  }
-  return normalized;
+/**
+ * 将模型输出的路径对应到文件清单，兼容反引号、加粗、引号包裹以及 ./、a/、b/ 前缀
+ */
+function resolvePathToken(value: string, fileSet: Set<string>): string | undefined {
+  const trimmed = value.trim();
+  const unwrapped = trimmed.replace(/^[`*"']+|[`*"']+$/g, '').trim();
+  const withoutDot = unwrapped.replace(/^\.\//, '');
+  return [trimmed, unwrapped, withoutDot, withoutDot.replace(/^[ab]\//, '')]
+    .find((candidate) => fileSet.has(candidate));
 }
 
-function buildFallbackDescription(file: string): string {
+function buildFallbackDescription(file: string, language: CommitLanguage): string {
   const name = file.split('/').pop() || file;
+  if (language === 'en') {
+    return `Update ${name}`;
+  }
   if (name.endsWith('.vue')) {
     return `调整 ${name.replace('.vue', '')} 组件逻辑`;
   }

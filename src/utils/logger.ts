@@ -94,13 +94,6 @@ export function errorBlock(title: string, fields: Array<LogField | undefined> = 
   }
 }
 
-/**
- * 显示输出通道
- */
-export function show(): void {
-  getChannel()?.show();
-}
-
 export function clearThinkingOutput(): void {
   thinkingOutputChannel?.clear();
 }
