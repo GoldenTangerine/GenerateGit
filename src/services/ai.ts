@@ -126,8 +126,8 @@ export async function generateCommitMessage(
   }
   // 用户显式选择非流式优先时（多为代理不支持流式），不为实时预览强制改走流式
   const canStreamPreview = config.chatCompletionsDelivery === 'stream-first' || !config.chatCompletionsDeliveryExplicit;
-  // 单段请求时优先走流式，便于实时输出日志与思考；是否写入输入框由 onPartialText 决定
-  const preferStream = diffChunks.length === 1 && config.streamToInputBox && canStreamPreview;
+  // 单段请求时优先走流式，便于实时输出日志与思考；正文预览展示在哪里由 onPartialText 决定
+  const preferStream = diffChunks.length === 1 && canStreamPreview;
 
   const retryStatusLabel = config.retryStatusCodes.length > 0
     ? config.retryStatusCodes.join(', ')
@@ -436,8 +436,7 @@ export async function generateTitleCandidates(
   });
 
   // 与主消息保持一致：允许时优先流式，便于实时输出思考与进度
-  const preferStream = config.streamToInputBox
-    && (config.chatCompletionsDelivery === 'stream-first' || !config.chatCompletionsDeliveryExplicit);
+  const preferStream = config.chatCompletionsDelivery === 'stream-first' || !config.chatCompletionsDeliveryExplicit;
   const requestConfig: GenerateCommitConfig = preferStream
     ? { ...config, chatCompletionsDelivery: 'stream-first' }
     : config;

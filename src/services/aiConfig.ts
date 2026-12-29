@@ -51,7 +51,6 @@ const DEFAULT_THINKING_ENABLED = true;
 const DEFAULT_THINKING_EFFORT = 'medium';
 const DEFAULT_LANGUAGE: CommitLanguage = 'zh-CN';
 const DEFAULT_CONFIRM_CHUNK_THRESHOLD = 5;
-const DEFAULT_STREAM_TO_INPUT_BOX = true;
 
 export interface GenerateCommitConfig {
   apiEndpoint: string;
@@ -84,7 +83,6 @@ export interface GenerateCommitConfig {
   compactDeletedFiles: boolean;
   language: CommitLanguage;
   confirmChunkThreshold: number;
-  streamToInputBox: boolean;
 }
 
 /**
@@ -128,8 +126,7 @@ export function getConfig(apiKey: string): GenerateCommitConfig {
     summaryOnlyPatterns: config.get<string[]>('summaryOnlyPatterns') ?? DEFAULT_SUMMARY_ONLY_PATTERNS,
     compactDeletedFiles: config.get<boolean>('compactDeletedFiles') ?? true,
     language: resolveLanguage(config.get<string>('language')),
-    confirmChunkThreshold: resolveConfirmChunkThreshold(config.get<number>('confirmChunkThreshold')),
-    streamToInputBox: config.get<boolean>('streamToInputBox') ?? DEFAULT_STREAM_TO_INPUT_BOX
+    confirmChunkThreshold: resolveConfirmChunkThreshold(config.get<number>('confirmChunkThreshold'))
   };
 }
 

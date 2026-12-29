@@ -32,6 +32,8 @@ let messageAction: string | undefined;
 let inputValue: string | undefined;
 let warningAction: string | undefined;
 let warnings: string[] = [];
+let progressMessages: string[] = [];
+let cancelFromNotification: (() => void) | undefined;
 let repositories: unknown[] = [];
 const commands = new Map<string, (...args: unknown[]) => Promise<void>>();
 
@@ -53,6 +55,15 @@ const vscodeStub = {
       return warningAction;
     },
     showQuickPick: async (items: Json[]) => items[items.length - 1],
+    withProgress: async (_options: Json, task: (progress: Json, token: Json) => Promise<unknown>) => task(
+      { report: ({ message }: { message: string }) => progressMessages.push(message) },
+      {
+        onCancellationRequested: (listener: () => void) => {
+          cancelFromNotification = listener;
+          return { dispose() {} };
+        }
+      }
+    ),
     createStatusBarItem: () => ({ show() {}, dispose() {} }),
     showErrorMessage: async () => undefined,
     showInformationMessage: async () => messageAction,
@@ -72,6 +83,7 @@ const vscodeStub = {
     executeCommand: async () => undefined
   },
   StatusBarAlignment: { Left: 1 },
+  ProgressLocation: { Notification: 15 },
   ThemeColor: class {},
   ConfigurationTarget: { Global: 1 },
   CancellationError: class extends Error {},
@@ -162,6 +174,8 @@ after(() => {
 beforeEach(() => {
   requests = [];
   warnings = [];
+  progressMessages = [];
+  cancelFromNotification = undefined;
   warningAction = undefined;
   inputValue = undefined;
   configure();
@@ -428,5 +442,75 @@ test('生成命令先校验 API Key 再暂存，冲突时停止，选定候选�
   handler = (_body, response) => sendJson(response, 401, { error: { message: 'bad key' } });
   await generateCommand();
   assert.equal(repository.inputBox.value.startsWith('[前端]'), true);
+  extension.deactivate();
+});
+
+test('生成期间清空输入框并在通知中预览，失败或取消时恢复，开启开关后逐字写入', async () => {
+  const { repository, run, dir } = createRepository();
+  fs.writeFileSync(path.join(dir, 'a.ts'), 'a\n');
+  run('add', 'a.ts');
+  Object.assign(repository, {
+    rootUri: { fsPath: dir, toString: () => dir },
+    state: { indexChanges: [{}], workingTreeChanges: [], mergeChanges: [], HEAD: { name: 'main' } },
+    inputBox: { value: '修复空值' }
+  });
+  repositories = [repository];
+  await extension.activate({
+    subscriptions: [],
+    secrets: { get: async () => 'test-key' },
+    globalState: { get: () => undefined }
+  } as unknown as vscode.ExtensionContext);
+  const generateCommand = commands.get('generate-git-commit.generate')!;
+  const inputDuringRequest: string[] = [];
+
+  // 失败时恢复原内容
+  configure({ apiMode: 'openai-chat' });
+  handler = (_body, response) => {
+    inputDuringRequest.push(repository.inputBox.value);
+    sendJson(response, 401, { error: { message: 'bad key' } });
+  };
+  await generateCommand();
+  assert.deepEqual(inputDuringRequest, ['']);
+  assert.equal(repository.inputBox.value, '修复空值');
+
+  // 通知中取消时恢复原内容；用户已重新输入时保留新内容
+  handler = () => cancelFromNotification?.();
+  await generateCommand();
+  assert.equal(repository.inputBox.value, '修复空值');
+  handler = () => {
+    repository.inputBox.value = '新的意图';
+    cancelFromNotification?.();
+  };
+  await generateCommand();
+  assert.equal(repository.inputBox.value, '新的意图');
+
+  // 分两次返回正文，在两次之间记录输入框内容
+  const streamInTwoParts = (response: http.ServerResponse) => {
+    const send = (content: string) => response.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`);
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    send(TITLE);
+    setTimeout(() => {
+      inputDuringRequest.push(repository.inputBox.value);
+      send(MESSAGE.slice(TITLE.length));
+      response.end('data: [DONE]\n\n');
+    }, 100);
+  };
+  requests = [];
+  progressMessages = [];
+  inputDuringRequest.length = 0;
+  handler = (_body, response) => streamInTwoParts(response);
+  await generateCommand();
+  assert.equal(requests[0].stream, true);
+  assert.match(JSON.stringify(requests[0].messages), /新的意图/);
+  assert.deepEqual(inputDuringRequest, ['']);
+  assert.equal(progressMessages.includes(TITLE), true);
+  const finalMessage = String(repository.inputBox.value);
+  assert.equal(finalMessage.split('\n')[0], TITLE);
+  assert.match(finalMessage, /a\.ts/);
+
+  configure({ apiMode: 'openai-chat', streamToInputBox: true });
+  inputDuringRequest.length = 0;
+  await generateCommand();
+  assert.deepEqual(inputDuringRequest, [TITLE]);
   extension.deactivate();
 });
